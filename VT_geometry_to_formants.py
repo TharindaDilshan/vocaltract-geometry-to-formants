@@ -628,7 +628,7 @@ def first_four_formants_from_area_function(
 # ----------------------------
 
 def main():
-    stl_path = "VT_174_tract_only.stl"   
+    stl_path = "data/VT_174_tract_only.stl"   
     pitch = 0.75              # voxel size in your units (mm if your STL is in mm). Smaller = better but slower.
     resample_step = 4.0       # centerline sampling step (mm)
     spline_smoothing = 5.0    # larger -> smoother centerline
