@@ -359,6 +359,162 @@ def visualize(mesh, centerline_xyz, origin, pitch, inside=None, show_voxels=Fals
 
     pl.show()
 
+def visualize_area_function_in_mesh(
+    mesh: pv.PolyData,
+    centerline_xyz: np.ndarray,
+    s: np.ndarray,
+    A: np.ndarray,
+    stride: int = 5,
+    scale: float = 1.0,
+    show_rings: bool = True,
+    show_disks: bool = False,
+    ring_resolution: int = 48,
+    ring_tube_radius: float | None = None,
+    centerline_tube_radius: float | None = None,
+    mesh_opacity: float = 0.20,
+):
+    """
+    Visualize the area function A(s) inside the 3D airway mesh along the extracted centerline.
+
+    Parameters (match what you already have from your pipeline):
+      mesh:
+        The airway surface mesh (pyvista PolyData), e.g. pv.read("airway.stl")
+      centerline_xyz:
+        (N,3) centerline points in world coordinates (same coordinate system as mesh)
+        -> this is the 'centerline_xyz' you saved/used.
+      s:
+        (N,) arc-length positions corresponding to each centerline point
+      A:
+        (N,) area function values corresponding to each centerline point (same indexing as s)
+      stride:
+        Use every `stride`-th sample for visualization (reduces clutter)
+      scale:
+        Multiplies the visual radius derived from area (purely for display; does NOT change data)
+      show_rings:
+        If True, draws circular rings (wireframe-style) oriented normal to centerline tangent
+      show_disks:
+        If True, draws filled disks (can be heavy; optional)
+      ring_resolution:
+        Number of points around each ring/disk
+      ring_tube_radius:
+        Thickness of ring line in world units. If None, chosen automatically from median radius.
+      centerline_tube_radius:
+        Thickness of the centerline tube. If None, chosen automatically.
+      mesh_opacity:
+        Opacity of the mesh in the viewer
+
+    Notes:
+      - This visualization uses radius r(s) = sqrt(A(s)/pi). For non-circular cross-sections,
+        this is an *equivalent radius* (same area).
+      - Tangent is computed by finite differences on centerline_xyz.
+      - This does NOT slice the mesh; it visualizes the area function as equivalent circles
+        placed along the centerline, which is the simplest and most stable visual QA.
+    """
+
+    # --- Validate inputs ---
+    mesh = mesh.triangulate() if hasattr(mesh, "triangulate") else mesh
+    cl = np.asarray(centerline_xyz, dtype=float)
+    s = np.asarray(s, dtype=float).reshape(-1)
+    A = np.asarray(A, dtype=float).reshape(-1)
+
+    if cl.ndim != 2 or cl.shape[1] != 3:
+        raise ValueError("centerline_xyz must be an (N,3) array.")
+    if s.size != cl.shape[0] or A.size != cl.shape[0]:
+        raise ValueError("s and A must have the same length as centerline_xyz (N).")
+    if np.any(A <= 0):
+        # for visualization, clamp tiny/negative to avoid NaNs
+        A = np.maximum(A, np.max(A) * 1e-12)
+
+    # --- Equivalent radius from area ---
+    r = np.sqrt(A / np.pi) * float(scale)
+
+    # --- Tangents (finite differences) ---
+    tang = np.zeros_like(cl)
+    tang[1:-1] = cl[2:] - cl[:-2]
+    tang[0] = cl[1] - cl[0]
+    tang[-1] = cl[-1] - cl[-2]
+    tang_norm = np.linalg.norm(tang, axis=1) + 1e-12
+    tang = (tang.T / tang_norm).T
+
+    def orthonormal_basis_from_tangent(t):
+        t = t / (np.linalg.norm(t) + 1e-12)
+        a = np.array([1.0, 0.0, 0.0]) if abs(t[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u = np.cross(t, a)
+        u = u / (np.linalg.norm(u) + 1e-12)
+        v = np.cross(t, u)
+        v = v / (np.linalg.norm(v) + 1e-12)
+        return u, v
+
+    # Auto thickness choices
+    r_med = float(np.median(r))
+    if ring_tube_radius is None:
+        ring_tube_radius = max(0.01 * r_med, 1e-6)
+    if centerline_tube_radius is None:
+        centerline_tube_radius = max(0.02 * r_med, 1e-6)
+
+    # Subsample indices for cleaner viewing
+    idxs = np.arange(0, cl.shape[0], max(1, int(stride)))
+    if idxs[-1] != cl.shape[0] - 1:
+        idxs = np.append(idxs, cl.shape[0] - 1)
+
+    # --- Build rings/disks as PolyData ---
+    all_rings = []
+    all_disks = []
+
+    theta = np.linspace(0.0, 2.0 * np.pi, int(ring_resolution), endpoint=False)
+
+    for i in idxs:
+        c = cl[i]
+        t = tang[i]
+        rad = float(r[i])
+
+        u, v = orthonormal_basis_from_tangent(t)
+
+        circle_pts = (
+            c[None, :]
+            + (rad * np.cos(theta))[:, None] * u[None, :]
+            + (rad * np.sin(theta))[:, None] * v[None, :]
+        )
+
+        ring = pv.PolyData(circle_pts)
+        ring.lines = np.hstack([[len(circle_pts)] + list(range(len(circle_pts))) + [0]])
+        all_rings.append(ring)
+
+        if show_disks:
+            # Filled disk: use pv.Polygon in plane with radius; easiest via Disk source
+            # Construct disk aligned to tangent using a transform
+            disk = pv.Disc(center=c, inner=0.0, outer=rad, normal=t, r_res=1, c_res=ring_resolution)
+            all_disks.append(disk)
+
+    rings_pd = all_rings[0].copy() if all_rings else pv.PolyData()
+    for rr in all_rings[1:]:
+        rings_pd = rings_pd.merge(rr)
+
+    disks_pd = None
+    if show_disks and all_disks:
+        disks_pd = all_disks[0].copy()
+        for dd in all_disks[1:]:
+            disks_pd = disks_pd.merge(dd)
+
+    # --- Centerline spline for nicer rendering ---
+    cl_spline = pv.Spline(cl, max(200, cl.shape[0]))
+
+    # --- Plot ---
+    pl = pv.Plotter()
+    pl.add_mesh(mesh, opacity=float(mesh_opacity), color="lightgray")
+
+    # Centerline (tube)
+    pl.add_mesh(cl_spline.tube(radius=float(centerline_tube_radius)), color="red")
+
+    # Rings / disks
+    if show_rings and rings_pd.n_points > 0:
+        pl.add_mesh(rings_pd.tube(radius=float(ring_tube_radius)), color="white")
+    if show_disks and disks_pd is not None and disks_pd.n_points > 0:
+        pl.add_mesh(disks_pd, opacity=0.25)
+
+    pl.add_axes()
+    pl.show()
+
 def first_four_formants_from_area_function(
     s: np.ndarray,
     A: np.ndarray,
@@ -531,6 +687,7 @@ def main():
 
     # 7) Visualize
     visualize(mesh, centerline_xyz, origin, pitch, inside=inside, show_voxels=False)
+    visualize_area_function_in_mesh(mesh, centerline_xyz, s, A, stride=2)
 
     # 8) Estimate first four formants
     _ = first_four_formants_from_area_function(s, A)
