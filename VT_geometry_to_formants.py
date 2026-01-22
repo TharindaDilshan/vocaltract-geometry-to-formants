@@ -359,7 +359,113 @@ def visualize(mesh, centerline_xyz, origin, pitch, inside=None, show_voxels=Fals
 
     pl.show()
 
-import numpy as np
+def first_four_formants_from_area_function(
+    s: np.ndarray,
+    A: np.ndarray,
+    n_formants: int = 4,
+    c: float = 343.0,          # m/s
+    rho: float = 1.2,          # kg/m^3
+    f_min: float = 200.0,
+    f_max: float = 5000.0,
+    n_freq: int = 20000,
+    end_correction_factor: float = 0.61,
+    peak_prominence_db: float = 6.0,
+) -> np.ndarray:
+    """
+    Estimate first n_formants from vocal-tract area function A(s) using a 1D lossless
+    transfer-matrix tube model (glottis ~ closed, lips ~ pressure-release).
+    Prints the first 4 formants by default.
+
+    Parameters are based on your area-function outputs:
+      s: arc-length positions along centerline (mm or m)
+      A: cross-sectional areas (mm^2 or m^2), same sampling as s
+    """
+
+    s = np.asarray(s, dtype=float).reshape(-1)
+    A = np.asarray(A, dtype=float).reshape(-1)
+    if s.size != A.size or s.size < 4:
+        raise ValueError("s and A must be 1D arrays of the same length, length >= 4.")
+    if np.any(np.diff(s) <= 0):
+        raise ValueError("s must be strictly increasing (arc-length).")
+
+    # ---- Unit guard: if length looks like mm-scale, convert to SI ----
+    L = float(s[-1] - s[0])
+    # Typical vocal tract length: ~0.10–0.20 m. If L > 1, it's almost certainly mm.
+    if L > 1.0:
+        s = s * 1e-3
+        A = A * 1e-6
+        L = L * 1e-3
+
+    # Quick sanity: expected F1 quarter-wave
+    F1_qw = c / (4.0 * max(L, 1e-6))
+    if F1_qw < 50.0:
+        raise ValueError(
+            f"Tract length implies F1~{F1_qw:.1f} Hz (too low). "
+            f"Check units: s must be meters (or will be auto-converted from mm)."
+        )
+
+    # Avoid zero/negative areas
+    A = np.maximum(A, np.max(A) * 1e-10)
+
+    # Segment model: piecewise-constant area per segment
+    ds = np.diff(s)
+    A_seg = 0.5 * (A[:-1] + A[1:])
+
+    # Lip end correction: extend effective length by ~0.61*r_lip
+    r_lip = np.sqrt(A[-1] / np.pi)
+    ds = ds.copy()
+    ds[-1] += end_correction_factor * r_lip
+
+    # Frequency grid
+    f = np.linspace(f_min, f_max, int(n_freq))
+    w = 2.0 * np.pi * f
+    k = w / c
+    j = 1j
+
+    Zin_mag = np.empty_like(f)
+
+    # Transfer matrix cascade
+    for idx, ki in enumerate(k):
+        M00 = 1.0 + 0.0j
+        M01 = 0.0 + 0.0j
+        M10 = 0.0 + 0.0j
+        M11 = 1.0 + 0.0j
+
+        for Lseg, area in zip(ds, A_seg):
+            Zc = rho * c / area
+            ck = np.cos(ki * Lseg)
+            sk = np.sin(ki * Lseg)
+
+            T00 = ck
+            T01 = j * Zc * sk
+            T10 = j * (1.0 / Zc) * sk
+            T11 = ck
+
+            N00 = M00 * T00 + M01 * T10
+            N01 = M00 * T01 + M01 * T11
+            N10 = M10 * T00 + M11 * T10
+            N11 = M10 * T01 + M11 * T11
+            M00, M01, M10, M11 = N00, N01, N10, N11
+
+        # Pressure-release lips (Z_L = 0) => Zin = B/D = M01/M11
+        Zin = M01 / (M11 + 1e-30)
+        Zin_mag[idx] = np.abs(Zin)
+
+    # Work in dB relative to max
+    Zin_db = 20.0 * np.log10(Zin_mag / (np.max(Zin_mag) + 1e-30) + 1e-30)
+
+    # Find peaks (resonances) in |Zin|
+    peaks, props = find_peaks(Zin_db, prominence=peak_prominence_db)
+
+    formants = f[peaks][:n_formants]
+    if formants.size < n_formants:
+        # If too strict, relax slightly
+        peaks, _ = find_peaks(Zin_db, prominence=max(2.0, peak_prominence_db * 0.5))
+        formants = f[peaks][:n_formants]
+
+    print("Estimated formants (Hz): " + ", ".join(f"{x:.1f}" for x in formants))
+
+    return formants
 
 # ----------------------------
 # Main script
@@ -425,6 +531,9 @@ def main():
 
     # 7) Visualize
     visualize(mesh, centerline_xyz, origin, pitch, inside=inside, show_voxels=False)
+
+    # 8) Estimate first four formants
+    _ = first_four_formants_from_area_function(s, A)
 
     # Optional: quick plot if you want (matplotlib)
     try:
