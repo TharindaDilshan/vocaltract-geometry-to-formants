@@ -690,7 +690,7 @@ def main():
     visualize_area_function_in_mesh(mesh, centerline_xyz, s, A, stride=2)
 
     # 8) Estimate first four formants
-    _ = first_four_formants_from_area_function(s, A)
+    _ = first_four_formants_from_area_function(s, A[::-1])
 
     # Optional: quick plot if you want (matplotlib)
     try:
